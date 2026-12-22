@@ -1,8 +1,8 @@
 {
   "name": "satpam-repo",
   "version": "0.1.0",
-  "description": "Night-shift agent crew that audits a repo overnight: inspector + reviewer, checkpoint resume, morning report.",
-  "license": "MIT",
+  "description": "Node.js night-shift crew on Omega",
+  "main": "src/launcher.js",
   "type": "commonjs",
   "engines": {
     "node": ">=22.18.0"
@@ -13,6 +13,13 @@
     "once": "node src/launcher.js --passes 1",
     "drill": "node src/launcher.js --passes 1 --crash-after-inspector"
   },
+  "keywords": [
+    "satpam",
+    "omega",
+    "night-shift"
+  ],
+  "author": "",
+  "license": "MIT",
   "dependencies": {
     "@future-agi/omega-sdk": "^1.5.0"
   }

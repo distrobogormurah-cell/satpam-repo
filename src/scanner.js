@@ -1,62 +1,120 @@
-'use strict';
 const fs = require('fs');
 const path = require('path');
 
-const SKIP_DIRS = new Set(['node_modules', '.git', '.omega', 'coverage']);
-const TEXT_EXT = /\.(js|mjs|cjs|ts|tsx|jsx|md|json|yml|yaml)$/i;
-const MARKERS = [
-  { type: 'todo', re: /\b(TODO|FIXME|HACK|XXX)\b[:\s]?(.*)$/ },
-  { type: 'console', re: /\bconsole\.(log|debug)\s*\(/ },
-];
-
-function walk(dir, base, out) {
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (entry.isDirectory()) {
-      if (!SKIP_DIRS.has(entry.name)) walk(path.join(dir, entry.name), base, out);
-    } else if (entry.isFile() && TEXT_EXT.test(entry.name)) {
-      out.push(path.relative(base, path.join(dir, entry.name)));
-    }
-  }
-  return out;
-}
-
-/** Deterministic scan: every finding carries file + line + raw evidence text. */
 function scanRepo(targetDir) {
   const findings = [];
-  for (const rel of walk(targetDir, targetDir, [])) {
-    const lines = fs.readFileSync(path.join(targetDir, rel), 'utf8').split(/\r?\n/);
-    lines.forEach((line, i) => {
-      for (const m of MARKERS) {
-        const hit = line.match(m.re);
-        if (hit) findings.push({ type: m.type, file: rel, line: i + 1, evidence: line.trim().slice(0, 160) });
+  const resolvedTarget = path.resolve(targetDir);
+
+  function walk(currentDir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch (err) {
+      return;
+    }
+
+    for (const entry of entries) {
+      const fullPath = path.join(currentDir, entry.name);
+      const relPath = path.relative(resolvedTarget, fullPath);
+
+      if (entry.isDirectory()) {
+        if (entry.name === 'node_modules' || entry.name === '.satpam' || entry.name === '.git') {
+          continue;
+        }
+        walk(fullPath);
+      } else if (entry.isFile()) {
+        if (entry.name === 'node_modules' || entry.name === '.satpam' || entry.name === '.git') {
+          continue;
+        }
+
+        // Check if file is in any skipped directory along the path
+        const parts = relPath.split(path.sep);
+        if (parts.some(p => p === 'node_modules' || p === '.satpam' || p === '.git')) {
+          continue;
+        }
+
+        const ext = path.extname(entry.name).toLowerCase();
+        
+        if (ext === '.js') {
+          try {
+            const content = fs.readFileSync(fullPath, 'utf8');
+            const lines = content.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i];
+              const lineNum = i + 1;
+
+              // Check for TODO / FIXME markers (case-insensitive or exact, let's match TODO/FIXME case-insensitively or as words)
+              // Usually TODO or FIXME in comments or code, let's detect TODO or FIXME.
+              const todoFixmeMatch = line.match(/\b(TODO|FIXME)\b/i);
+              if (todoFixmeMatch) {
+                findings.push({
+                  type: 'todo_fixme',
+                  file: relPath,
+                  line: lineNum,
+                  evidence: line.trim(),
+                  message: `Found ${todoFixmeMatch[1]} marker`
+                });
+              }
+
+              // Check for stray console.log in .js files
+              // console.log(...)
+              if (/\bconsole\.log\b/.test(line)) {
+                findings.push({
+                  type: 'stray_console_log',
+                  file: relPath,
+                  line: lineNum,
+                  evidence: line.trim(),
+                  message: 'Found stray console.log'
+                });
+              }
+            }
+          } catch (err) {
+            // ignore read errors
+          }
+        }
+
+        // Check README files for npm run commands missing from package.json scripts
+        if (/^README(\.md|\.txt)?$/i.test(entry.name)) {
+          try {
+            const content = fs.readFileSync(fullPath, 'utf8');
+            // Look for npm run <script> or npm test etc.
+            // e.g., npm run foo, npm test, npm run-script bar
+            const npmRunRegex = /npm\s+(?:run\s+([a-zA-Z0-9_:-]+)|test|start)/g;
+            let match;
+            // Read package.json scripts
+            let pkgScripts = {};
+            try {
+              const pkgJson = JSON.parse(fs.readFileSync(path.join(resolvedTarget, 'package.json'), 'utf8'));
+              pkgScripts = pkgJson.scripts || {};
+            } catch (e) {}
+
+            const lines = content.split(/\r?\n/);
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i];
+              const lineNum = i + 1;
+              let reg = /npm\s+run\s+([a-zA-Z0-9_:-]+)|npm\s+(test|start)/g;
+              let m;
+              while ((m = reg.exec(line)) !== null) {
+                const scriptName = m[1] || m[2];
+                if (scriptName && !pkgScripts[scriptName]) {
+                  findings.push({
+                    type: 'missing_npm_script',
+                    file: relPath,
+                    line: lineNum,
+                    evidence: line.trim(),
+                    message: `README references npm script '${scriptName}' which is missing from package.json scripts`
+                  });
+                }
+              }
+            }
+          } catch (err) {}
+        }
       }
-    });
+    }
   }
-  findings.push(...readmeScriptMismatch(targetDir));
+
+  walk(resolvedTarget);
   return findings;
 }
 
-/** README documents `npm run X` / `npm X` commands that package.json does not define. */
-function readmeScriptMismatch(targetDir) {
-  const readme = path.join(targetDir, 'README.md');
-  const pkgFile = path.join(targetDir, 'package.json');
-  if (!fs.existsSync(readme) || !fs.existsSync(pkgFile)) return [];
-  let scripts = {};
-  try { scripts = JSON.parse(fs.readFileSync(pkgFile, 'utf8')).scripts || {}; } catch { return []; }
-  const out = [];
-  const lines = fs.readFileSync(readme, 'utf8').split(/\r?\n/);
-  lines.forEach((line, i) => {
-    const re = /npm\s+(?:run\s+)?([a-z][a-z0-9:_-]*)/gi;
-    let m;
-    while ((m = re.exec(line)) !== null) {
-      const name = m[1].toLowerCase();
-      if (['install', 'ci', 'init', 'exec', 'test', 'start'].includes(name) && (name in scripts || name === 'install' || name === 'ci' || name === 'init' || name === 'exec')) continue;
-      if (!(name in scripts)) {
-        out.push({ type: 'readme-script-missing', file: 'README.md', line: i + 1, evidence: line.trim().slice(0, 160), script: name });
-      }
-    }
-  });
-  return out;
-}
-
-module.exports = { scanRepo, readmeScriptMismatch };
+module.exports = { scanRepo };
