@@ -1,5 +1,3 @@
-// TODO: replace in-memory store with a real database
-function main() {
-  console.log('sample service up'); // FIXME: use a logger
-}
-main();
+// TODO: implement core service logic
+// FIXME: handle unhandled rejections properly
+console.log("sample-service running");
