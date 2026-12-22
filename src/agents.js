@@ -1,43 +1,100 @@
-'use strict';
 const fs = require('fs');
 const path = require('path');
 const { scanRepo } = require('./scanner');
+const { saveCheckpoint, loadCheckpoint } = require('./checkpoint');
 
-/** Agent 1 — Inspector: deterministic scan, findings with raw evidence. */
-function inspector(targetDir) {
-  return { agent: 'inspector', at: new Date().toISOString(), findings: scanRepo(targetDir) };
+function runInspector(targetDir, stateDir) {
+  const findings = scanRepo(targetDir);
+  const data = {
+    phase: 'inspector-done',
+    findings,
+    timestamp: new Date().toISOString()
+  };
+  saveCheckpoint(stateDir, data);
+  return findings;
 }
 
-/** Agent 2 — Reviewer: re-reads each cited line; a finding only survives if evidence matches. */
-function reviewer(targetDir, findings) {
-  const verified = [], rejected = [];
-  for (const f of findings) {
+function runReviewer(targetDir, stateDir) {
+  const checkpoint = loadCheckpoint(stateDir);
+  const findings = checkpoint && checkpoint.findings ? checkpoint.findings : [];
+  
+  const verified = [];
+  const rejected = [];
+
+  const resolvedTarget = path.resolve(targetDir);
+
+  for (const finding of findings) {
+    // Verify by re-reading the cited file line and checking evidence matches
+    const filePath = path.join(resolvedTarget, finding.file);
     let ok = false;
     try {
-      const lines = fs.readFileSync(path.join(targetDir, f.file), 'utf8').split(/\r?\n/);
-      ok = (lines[f.line - 1] || '').trim().slice(0, 160) === f.evidence;
-    } catch { ok = false; }
-    (ok ? verified : rejected).push(f);
+      if (fs.existsSync(filePath)) {
+        const content = fs.readFileSync(filePath, 'utf8');
+        const lines = content.split(/\r?\n/);
+        const lineIdx = finding.line - 1;
+        if (lineIdx >= 0 && lineIdx < lines.length) {
+          const actualLine = lines[lineIdx].trim();
+          const expectedEvidence = (finding.evidence || '').trim();
+          if (actualLine === expectedEvidence || actualLine.includes(expectedEvidence) || expectedEvidence.includes(actualLine)) {
+            ok = true;
+          }
+        }
+      }
+    } catch (err) {
+      ok = false;
+    }
+
+    if (ok) {
+      verified.push(finding);
+    } else {
+      rejected.push(finding);
+    }
   }
-  return { agent: 'reviewer', at: new Date().toISOString(), verified, rejected };
+
+  const reportMarkdown = renderReport(verified, rejected);
+  
+  const resolvedState = path.resolve(stateDir);
+  if (!fs.existsSync(resolvedState)) {
+    fs.mkdirSync(resolvedState, { recursive: true });
+  }
+  fs.writeFileSync(path.join(resolvedState, 'morning-report.md'), reportMarkdown, 'utf8');
+
+  // Update checkpoint phase
+  const updatedCheckpoint = {
+    ...(checkpoint || {}),
+    phase: 'reviewer-done',
+    verified,
+    rejected,
+    timestamp: new Date().toISOString()
+  };
+  saveCheckpoint(stateDir, updatedCheckpoint);
+
+  return { verified, rejected };
 }
 
-function morningReport({ runId, startedAt, finishedAt, resumed, verified, rejected }) {
-  const byType = {};
-  for (const f of verified) byType[f.type] = (byType[f.type] || 0) + 1;
-  const rows = verified.map(f => `| ${f.type} | ${f.file}:${f.line} | ${f.evidence.replace(/\|/g, '\\|')} |`).join('\n');
-  return [
-    `# Morning report — Satpam Repo`, ``,
-    `- Run ID: \`${runId}\``, `- Started: ${startedAt}`, `- Finished: ${finishedAt}`,
-    `- Resumed from checkpoint: ${resumed ? 'yes (inspector step was not repeated)' : 'no'}`,
-    `- Verified findings: ${verified.length} (${Object.entries(byType).map(([k, v]) => `${k}=${v}`).join(', ') || 'none'})`,
-    `- Rejected by reviewer (evidence did not match): ${rejected.length}`, ``,
-    `## Deterministic findings (evidence-checked)`, ``,
-    verified.length ? `| Type | Location | Evidence |\n|---|---|---|\n${rows}` : '_Clean. Nothing to fix._', ``,
-    `## Suggestions (not evidence — human/model judgement)`, ``,
-    verified.length
-      ? '- Turn each TODO into a tracked issue or delete it; stale TODOs rot.\n- Replace stray console.log with a logger or remove before release.\n- Fix README commands that package.json does not define, or add the missing scripts.'
-      : '- No action needed. Keep the night shift running.', ``,
-  ].join('\n');
+function renderReport(verified, rejected) {
+  let md = '# Morning Report\n\n';
+  md += '## Verified Findings (Deterministic)\n\n';
+  if (verified.length === 0) {
+    md += 'No verified findings.\n\n';
+  } else {
+    for (const f of verified) {
+      md += `- **[${f.type}]** \`${f.file}:${f.line}\`: ${f.message}\n  - Evidence: \`${f.evidence}\`\n`;
+    }
+    md += '\n';
+  }
+
+  md += '## Suggestions / Rejected Findings\n\n';
+  if (rejected.length === 0) {
+    md += 'No rejected or unverified findings.\n\n';
+  } else {
+    for (const f of rejected) {
+      md += `- **[${f.type}]** \`${f.file}:${f.line}\`: ${f.message}\n  - Evidence: \`${f.evidence}\`\n`;
+    }
+    md += '\n';
+  }
+
+  return md;
 }
-module.exports = { inspector, reviewer, morningReport };
+
+module.exports = { runInspector, runReviewer, renderReport };

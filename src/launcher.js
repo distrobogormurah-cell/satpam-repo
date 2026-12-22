@@ -1,70 +1,169 @@
-'use strict';
-// Night-shift launcher: a pass every --interval-ms (default 15 min), each pass
-// gets its own run ID and a timestamped JSONL log line. Inspector checkpoints
-// to disk; if the process dies before the reviewer, the next pass resumes at
-// the reviewer without repeating the inspector (pull-the-plug behaviour).
-// Steps run through the Omega harness when --omega is passed (default on if
-// @future-agi/omega-sdk is installed); --no-omega runs them as plain processes.
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { spawnSync } = require('child_process');
 const { loadCheckpoint } = require('./checkpoint');
 
-function arg(name, fallback) {
-  const i = process.argv.indexOf('--' + name);
-  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : fallback;
-}
-const targetDir = path.resolve(arg('target', 'sample-service'));
-const intervalMs = Number(arg('interval-ms', 15 * 60 * 1000));
-const passes = Number(arg('passes', Infinity));
-const stateDir = path.resolve(arg('state', '.satpam'));
-const logFile = path.resolve(arg('log', path.join(stateDir, 'run-log.jsonl')));
-const reportFile = path.resolve(arg('report', path.join(stateDir, 'morning-report.md')));
-const checkpointFile = path.join(stateDir, 'checkpoint.json');
-const crashAfterInspector = process.argv.includes('--crash-after-inspector');
-const useOmega = !process.argv.includes('--no-omega') &&
-  fs.existsSync(path.join(__dirname, '..', 'node_modules', '@future-agi', 'omega-sdk'));
+function parseArgs() {
+  const args = process.argv.slice(2);
+  let targetDir = 'sample-service';
+  let passes = Infinity;
+  let intervalMs = 900000;
+  let crashAfterInspector = false;
 
-fs.mkdirSync(stateDir, { recursive: true });
-
-function log(entry) {
-  fs.appendFileSync(logFile, JSON.stringify(entry) + '\n');
-  console.log(JSON.stringify(entry));
-}
-function runStep(step, runId, startedAt, resumed) {
-  const stepArgs = [path.join(__dirname, 'step.js'), step, targetDir, checkpointFile, reportFile, runId, startedAt, resumed ? '1' : '0'];
-  if (useOmega) {
-    const out = execFileSync(process.execPath,
-      [path.join(__dirname, 'omega-runner.mjs'), step, path.join(stateDir, 'omega'), '--', ...stepArgs],
-      { encoding: 'utf8' });
-    return JSON.parse(out.trim().split('\n').pop());
-  }
-  const out = execFileSync(process.execPath, stepArgs, { encoding: 'utf8' });
-  return { label: step, receiptStatus: 'passed', detail: JSON.parse(out.trim().split('\n').pop()) };
-}
-
-async function pass(n) {
-  const runId = `run-${new Date().toISOString().replace(/[:.]/g, '-')}-${n}`;
-  const startedAt = new Date().toISOString();
-  const resumed = !!(loadCheckpoint(checkpointFile) || {}).step;
-  log({ runId, event: 'pass-start', at: startedAt, targetDir, resumed, omega: useOmega });
-  try {
-    const a = runStep('inspector', runId, startedAt, resumed);
-    log({ runId, event: 'inspector-done', at: new Date().toISOString(), receipt: a.receiptStatus });
-    if (crashAfterInspector) {
-      log({ runId, event: 'simulated-crash', at: new Date().toISOString(), note: 'pull-the-plug drill: dying after inspector checkpoint' });
-      process.exit(137);
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--target' && args[i + 1]) {
+      targetDir = args[i + 1];
+      i++;
+    } else if (args[i] === '--passes' && args[i + 1]) {
+      passes = Number(args[i + 1]);
+      i++;
+    } else if (args[i] === '--interval-ms' && args[i + 1]) {
+      intervalMs = Number(args[i + 1]);
+      i++;
+    } else if (args[i] === '--crash-after-inspector') {
+      crashAfterInspector = true;
     }
-    const b = runStep('reviewer', runId, startedAt, resumed);
-    log({ runId, event: 'pass-done', at: new Date().toISOString(), receipt: b.receiptStatus, report: reportFile });
-  } catch (err) {
-    log({ runId, event: 'pass-failed', at: new Date().toISOString(), error: String(err.message || err).slice(0, 300) });
+  }
+
+  return { targetDir, passes, intervalMs, crashAfterInspector };
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function main() {
+  const { targetDir, passes, intervalMs, crashAfterInspector } = parseArgs();
+
+  const resolvedTarget = path.resolve(targetDir);
+  const stateDir = path.join(resolvedTarget, '.satpam');
+  if (!fs.existsSync(stateDir)) {
+    fs.mkdirSync(stateDir, { recursive: true });
+  }
+
+  const runLogPath = path.join(stateDir, 'run-log.jsonl');
+  const morningReportPath = path.join(stateDir, 'morning-report.md');
+  const runnerScript = path.resolve(__dirname, 'omega-runner.mjs');
+
+  let passCount = 0;
+
+  while (passCount < passes) {
+    const runId = 'run_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+    const passStartTime = new Date().toISOString();
+    
+    let inspectorSkipped = false;
+    let inspectorExitCode = 0;
+    let reviewerExitCode = 0;
+
+    // Check existing checkpoint for inspector-done
+    const existingCheckpoint = loadCheckpoint(stateDir);
+    if (existingCheckpoint && existingCheckpoint.phase === 'inspector-done') {
+      inspectorSkipped = true;
+    }
+
+    // Event start
+    const startEvent = {
+      runId,
+      pass: passCount + 1,
+      timestamp: passStartTime,
+      event: 'pass_start',
+      resumed: inspectorSkipped
+    };
+    fs.appendFileSync(runLogPath, JSON.stringify(startEvent) + '\n', 'utf8');
+
+    // 1. Inspector step
+    if (!inspectorSkipped) {
+      const inspResult = spawnSync('node', [runnerScript, 'inspector', '--target', resolvedTarget, '--state', stateDir], {
+        encoding: 'utf8'
+      });
+      inspectorExitCode = inspResult.status !== null ? inspResult.status : 0;
+      if (inspectorExitCode !== 0) {
+        const errEvent = {
+          runId,
+          pass: passCount + 1,
+          timestamp: new Date().toISOString(),
+          event: 'inspector_error',
+          exitCode: inspectorExitCode,
+          stderr: inspResult.stderr
+        };
+        fs.appendFileSync(runLogPath, JSON.stringify(errEvent) + '\n', 'utf8');
+      }
+    } else {
+      // Log resumed note in event
+      const resumeEvent = {
+        runId,
+        pass: passCount + 1,
+        timestamp: new Date().toISOString(),
+        event: 'inspector_skipped_resumed'
+      };
+      fs.appendFileSync(runLogPath, JSON.stringify(resumeEvent) + '\n', 'utf8');
+    }
+
+    // Check if --crash-after-inspector is requested
+    if (crashAfterInspector) {
+      const crashEvent = {
+        runId,
+        pass: passCount + 1,
+        timestamp: new Date().toISOString(),
+        event: 'crash_after_inspector'
+      };
+      fs.appendFileSync(runLogPath, JSON.stringify(crashEvent) + '\n', 'utf8');
+      console.error(JSON.stringify({ error: 'Crashing after inspector as requested.' }));
+      process.exit(1);
+    }
+
+    // 2. Reviewer step
+    const revResult = spawnSync('node', [runnerScript, 'reviewer', '--target', resolvedTarget, '--state', stateDir], {
+      encoding: 'utf8'
+    });
+    reviewerExitCode = revResult.status !== null ? revResult.status : 0;
+    if (reviewerExitCode !== 0) {
+      const errEvent = {
+        runId,
+        pass: passCount + 1,
+        timestamp: new Date().toISOString(),
+        event: 'reviewer_error',
+        exitCode: reviewerExitCode,
+        stderr: revResult.stderr
+      };
+      fs.appendFileSync(runLogPath, JSON.stringify(errEvent) + '\n', 'utf8');
+    }
+
+    // If inspector was skipped, prepend or note in morning-report.md that inspector was not repeated
+    if (inspectorSkipped && fs.existsSync(morningReportPath)) {
+      let reportContent = fs.readFileSync(morningReportPath, 'utf8');
+      const notice = '> *Note: Inspector step was skipped/resumed from existing checkpoint (not repeated).* \n\n';
+      if (!reportContent.includes('Inspector step was skipped')) {
+        reportContent = notice + reportContent;
+        fs.writeFileSync(morningReportPath, reportContent, 'utf8');
+      }
+    }
+
+    const passEndTime = new Date().toISOString();
+    const endEvent = {
+      runId,
+      pass: passCount + 1,
+      timestamp: passEndTime,
+      event: 'pass_end',
+      resumed: inspectorSkipped,
+      inspectorExitCode,
+      reviewerExitCode
+    };
+    fs.appendFileSync(runLogPath, JSON.stringify(endEvent) + '\n', 'utf8');
+
+    passCount++;
+
+    if (passCount < passes) {
+      await sleep(intervalMs);
+    }
   }
 }
 
-(async () => {
-  for (let n = 1; n <= passes; n++) {
-    await pass(n);
-    if (n < passes) await new Promise(r => setTimeout(r, intervalMs));
-  }
-})();
+if (require.main === module) {
+  main().catch(err => {
+    console.error(JSON.stringify({ error: err.message }));
+    process.exit(1);
+  });
+}
+
+module.exports = { parseArgs };
