@@ -3,31 +3,15 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { spawnSync } from 'child_process';
 import { defineHarness } from '@future-agi/omega-sdk';
+import argsModule from './args.js';
+
+const { parseStepArgs } = argsModule;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function parseArgs() {
-  const args = process.argv.slice(2);
-  const command = args[0];
-  let targetDir = '.';
-  let stateDir = './state';
-
-  for (let i = 1; i < args.length; i++) {
-    if (args[i] === '--target' && args[i + 1]) {
-      targetDir = args[i + 1];
-      i++;
-    } else if (args[i] === '--state' && args[i + 1]) {
-      stateDir = args[i + 1];
-      i++;
-    }
-  }
-
-  return { command, targetDir, stateDir };
-}
-
 async function main() {
-  const { command, targetDir, stateDir } = parseArgs();
+  const { command, targetDir, stateDir } = parseStepArgs(process.argv);
 
   if (command !== 'inspector' && command !== 'reviewer') {
     console.error(JSON.stringify({ error: 'Unknown command. Use inspector or reviewer.' }));

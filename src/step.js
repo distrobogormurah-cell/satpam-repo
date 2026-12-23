@@ -1,28 +1,10 @@
 #!/usr/bin/env node
 
 const { runInspector, runReviewer } = require('./agents');
-
-function parseArgs() {
-  const args = process.argv.slice(2);
-  const command = args[0];
-  let targetDir = '.';
-  let stateDir = './state';
-
-  for (let i = 1; i < args.length; i++) {
-    if (args[i] === '--target' && args[i + 1]) {
-      targetDir = args[i + 1];
-      i++;
-    } else if (args[i] === '--state' && args[i + 1]) {
-      stateDir = args[i + 1];
-      i++;
-    }
-  }
-
-  return { command, targetDir, stateDir };
-}
+const { parseStepArgs } = require('./args');
 
 function main() {
-  const { command, targetDir, stateDir } = parseArgs();
+  const { command, targetDir, stateDir } = parseStepArgs(process.argv);
 
   if (command === 'inspector') {
     const findings = runInspector(targetDir, stateDir);
