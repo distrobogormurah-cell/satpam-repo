@@ -34,7 +34,11 @@ The code in `src/` and `test/` was written by **Tirion** on the free
 Google Gemini tier (gemini-3.5-flash-lite) from a written prompt.
 Boy, the agent assisting the author, ran `npm install`, supplied the
 MIT LICENSE boilerplate, and verified: tests 6/6, secret scan clean,
-pull-the-plug drill passed. See `docs/FEEDBACK.md`.
+pull-the-plug drill passed. After SonarQube Cloud flagged two
+PATH-resolution security issues (javascript:S4036) in the launcher,
+Boy refactored that one file to spawn steps via `process.execPath`
+through a shared helper and re-verified tests 6/6. See
+`docs/FEEDBACK.md`.
 
 ## What the crew does
 
