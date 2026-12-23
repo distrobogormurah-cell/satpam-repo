@@ -32,6 +32,27 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+// Run one crew step with the current Node binary (absolute path via
+// process.execPath, so execution never relies on PATH resolution) and
+// log a step_error event when the step exits non-zero.
+function runStep(stepName, runnerScript, resolvedTarget, stateDir, runLogPath, runId) {
+  const result = spawnSync(process.execPath, [runnerScript, stepName, '--target', resolvedTarget, '--state', stateDir], {
+    encoding: 'utf8'
+  });
+  const exitCode = result.status !== null ? result.status : 0;
+  if (exitCode !== 0) {
+    const errEvent = {
+      runId,
+      timestamp: new Date().toISOString(),
+      event: stepName + '_error',
+      exitCode,
+      stderr: result.stderr
+    };
+    fs.appendFileSync(runLogPath, JSON.stringify(errEvent) + '\n', 'utf8');
+  }
+  return exitCode;
+}
+
 async function main() {
   const { targetDir, passes, intervalMs, crashAfterInspector } = parseArgs();
 
@@ -73,21 +94,7 @@ async function main() {
 
     // 1. Inspector step
     if (!inspectorSkipped) {
-      const inspResult = spawnSync('node', [runnerScript, 'inspector', '--target', resolvedTarget, '--state', stateDir], {
-        encoding: 'utf8'
-      });
-      inspectorExitCode = inspResult.status !== null ? inspResult.status : 0;
-      if (inspectorExitCode !== 0) {
-        const errEvent = {
-          runId,
-          pass: passCount + 1,
-          timestamp: new Date().toISOString(),
-          event: 'inspector_error',
-          exitCode: inspectorExitCode,
-          stderr: inspResult.stderr
-        };
-        fs.appendFileSync(runLogPath, JSON.stringify(errEvent) + '\n', 'utf8');
-      }
+      inspectorExitCode = runStep('inspector', runnerScript, resolvedTarget, stateDir, runLogPath, runId);
     } else {
       // Log resumed note in event
       const resumeEvent = {
@@ -113,21 +120,7 @@ async function main() {
     }
 
     // 2. Reviewer step
-    const revResult = spawnSync('node', [runnerScript, 'reviewer', '--target', resolvedTarget, '--state', stateDir], {
-      encoding: 'utf8'
-    });
-    reviewerExitCode = revResult.status !== null ? revResult.status : 0;
-    if (reviewerExitCode !== 0) {
-      const errEvent = {
-        runId,
-        pass: passCount + 1,
-        timestamp: new Date().toISOString(),
-        event: 'reviewer_error',
-        exitCode: reviewerExitCode,
-        stderr: revResult.stderr
-      };
-      fs.appendFileSync(runLogPath, JSON.stringify(errEvent) + '\n', 'utf8');
-    }
+    reviewerExitCode = runStep('reviewer', runnerScript, resolvedTarget, stateDir, runLogPath, runId);
 
     // If inspector was skipped, prepend or note in morning-report.md that inspector was not repeated
     if (inspectorSkipped && fs.existsSync(morningReportPath)) {
