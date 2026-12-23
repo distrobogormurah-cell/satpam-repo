@@ -33,5 +33,13 @@
 - Import from GitHub was straightforward; first analysis of the
   earlier tree: 287 lines, Security A (0 issues), Reliability C
   (1 issue), Maintainability A (0 issues), quality gate
-  "Not computed" on that first run. Re-analysis after the final
-  push is recorded in the submission.
+  "Not computed" on that first run.
+- Analysis of the final Tirion tree (23 Dec 2026): quality gate
+  Failed — Security B from two Low javascript:S4036 issues
+  (spawnSync('node', ...) relying on PATH resolution in
+  src/launcher.js) and duplicated lines 4.7% over the 3.0% limit;
+  Reliability A (0), Maintainability A (0). Boy fixed the launcher
+  (process.execPath + shared runStep helper, which also removes the
+  duplicated inspector/reviewer blocks), re-verified tests 6/6, and
+  pushed for re-analysis; the gate result after that push is what
+  the submission reports, pass or fail, as shown on SonarCloud.
